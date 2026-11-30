@@ -1,0 +1,140 @@
+# =====================================================================
+# Reconstructing species configuration from mutation distance matrix
+# Methods: Classical MDS (Lecture 17), Non-metric MDS (Kruskal), Sammon
+# =====================================================================
+library(MASS)       # isoMDS, sammon
+library(ggplot2)    # nicer plots (optional)
+
+# ---------- 1. Read data and build the distance matrix ----------------
+dat <- read.csv("C:/Users/jbsch/Downloads/MDS_Mutation/mutation_distances_1967.csv", stringsAsFactors = FALSE)
+D   <- as.matrix(dat[, 3:22])
+rownames(D) <- colnames(D) <- dat$species
+n <- nrow(D)
+
+# ---------- 2. Is D a valid distance matrix? (Lecture 17, a-c) ---------
+cat("Zero diagonal   :", all(diag(D) == 0), "\n")
+cat("Non-negative    :", all(D >= 0), "\n")
+cat("Symmetric       :", isSymmetric(unname(D)), "\n")
+
+# Locate asymmetric entries (these look like data-entry errors)
+idx <- which(D != t(D) & upper.tri(D), arr.ind = TRUE)
+asym <- data.frame(sp1 = rownames(D)[idx[, 1]], sp2 = colnames(D)[idx[, 2]],
+                   d12 = D[idx], d21 = t(D)[idx])
+print(asym)
+
+# Triangle inequality check (makes D a metric)
+tri_viol <- 0
+for (i in 1:n) for (j in 1:n) for (k in 1:n)
+  if (D[i, j] > D[i, k] + D[k, j] + 1e-9) tri_viol <- tri_viol + 1
+cat("Triangle inequality violations:", tri_viol, "\n")
+
+# Fix: symmetrise by averaging (state this clearly in the report)
+Ds <- (D + t(D)) / 2
+isSymmetric(unname(Ds))
+
+# ---------- 3. Is Ds Euclidean? B = HAH, check eigenvalues -------------
+A <- -0.5 * Ds^2
+H <- diag(n) - matrix(1 / n, n, n)
+B <- H %*% A %*% H
+eig <- eigen(B, symmetric = TRUE)
+round(eig$values, 2)           # negative eigenvalues => NOT an EDM
+cat("Number of negative eigenvalues:", sum(eig$values < -1e-8), "\n")
+
+# Goodness-of-fit measures for k dimensions (Mardia et al.)
+pos <- pmax(eig$values, 0)
+gof1 <- cumsum(abs(eig$values)) / sum(abs(eig$values))   # uses |lambda|
+gof2 <- cumsum(pos) / sum(pos)                           # uses positive part
+gof_tab <- data.frame(k = 1:n, eigenvalue = eig$values,
+                      GOF1 = gof1, GOF2 = gof2)
+print(round(gof_tab[1:8, ], 3))
+
+# Scree plot
+plot(1:n, eig$values, type = "b", pch = 19, xlab = "Dimension",
+     ylab = "Eigenvalue of B", main = "Scree plot of B = HAH")
+abline(h = 0, lty = 2, col = "red")
+
+# ---------- 4. Classical MDS (X = Gamma Lambda^{1/2}) ------------------
+# By hand, exactly as in the lecture
+k <- 2
+X_hand <- eig$vectors[, 1:k] %*% diag(sqrt(eig$values[1:k]))
+rownames(X_hand) <- rownames(D)
+
+# Built-in check (should match up to sign/rotation)
+cmd <- cmdscale(as.dist(Ds), k = 2, eig = TRUE)
+X_cmd <- cmd$points
+
+plot(X_cmd, type = "n", xlab = "Coordinate 1", ylab = "Coordinate 2",
+     main = "Classical MDS of species (mutation distances)")
+text(X_cmd, labels = rownames(X_cmd), cex = 0.8)
+
+# 3D version (optional)
+cmd3 <- cmdscale(as.dist(Ds), k = 3)
+
+# Shepard-type check: reproduced vs original distances
+Dhat_cmd <- as.matrix(dist(X_cmd))
+plot(Ds[upper.tri(Ds)], Dhat_cmd[upper.tri(Dhat_cmd)], pch = 19, cex = 0.6,
+     xlab = "Original distance", ylab = "MDS distance (k=2)",
+     main = "Classical MDS: fit")
+abline(0, 1, col = "red")
+
+# ---------- 5. Non-metric MDS (Kruskal stress, isotonic regression) ----
+set.seed(1)
+nm <- list()
+for (k in 1:5) nm[[k]] <- isoMDS(Ds, k = k, maxit = 200, trace = FALSE)
+stress_k <- sapply(nm, function(m) m$stress)          # in percent
+plot(1:5, stress_k, type = "b", pch = 19, xlab = "Dimension k",
+     ylab = "Kruskal stress (%)", main = "Stress vs dimension")
+abline(h = c(5, 10), lty = 2, col = c("darkgreen", "orange"))
+
+X_nm <- nm[[2]]$points
+plot(X_nm, type = "n", xlab = "Dim 1", ylab = "Dim 2",
+     main = "Non-metric MDS (Kruskal), k = 2")
+text(X_nm, labels = rownames(Ds), cex = 0.8)
+
+# Shepard diagram
+sh <- Shepard(as.dist(Ds), X_nm)
+plot(sh, pch = 19, cex = 0.6, xlab = "Original dissimilarity",
+     ylab = "Configuration distance", main = "Shepard diagram (k = 2)")
+lines(sh$x, sh$yf, type = "S", col = "red")
+
+# ---------- 6. Sammon mapping -----------------------------------------
+Ds_pos <- Ds + diag(1e-6, n)       # sammon() dislikes zeros off-diagonal only
+sm <- sammon(as.dist(Ds), y = X_cmd, k = 2, trace = FALSE)
+cat("Sammon stress:", sm$stress, "\n")
+plot(sm$points, type = "n", xlab = "Dim 1", ylab = "Dim 2",
+     main = "Sammon mapping")
+text(sm$points, labels = rownames(Ds), cex = 0.8)
+
+# ---------- 7. Compare configurations (Procrustes) --------------------
+library(vegan)   # install.packages("vegan") if needed
+protest(X_cmd, X_nm)           # classical vs non-metric
+protest(X_cmd, sm$points)      # classical vs Sammon
+
+# ---------- 8. Interpretation aid: hierarchical clustering ------------
+hc <- hclust(as.dist(Ds), method = "average")   # UPGMA = classic for phylogeny
+plot(hc, main = "Average-linkage dendrogram", xlab = "", sub = "")
+groups <- cutree(hc, k = 5)
+table(groups)
+plot(X_cmd, col = groups, pch = 19, xlab = "Coord 1", ylab = "Coord 2",
+     main = "Classical MDS coloured by cluster")
+text(X_cmd, labels = rownames(X_cmd), pos = 3, cex = 0.7)
+
+# ---------- 9. Sensitivity: original vs symmetrised -------------------
+# Run MDS on the unsymmetrised lower and upper triangles separately
+D_low <- D; D_low[upper.tri(D_low)] <- t(D)[upper.tri(D)]
+D_up  <- D; D_up[lower.tri(D_up)]   <- t(D)[lower.tri(D)]
+X_low <- cmdscale(as.dist(D_low), 2)
+X_up  <- cmdscale(as.dist(D_up), 2)
+protest(X_low, X_up)           # how much do the typos matter?
+
+# ---------- 10. Optional: reconstruct with a different k --------------
+# Compare reproduced distances for k = 2, 3, 4 using classical MDS
+for (k in 2:4) {
+  Xk <- cmdscale(as.dist(Ds), k = k)
+  cat("k =", k, " RMSE of distances:",
+      sqrt(mean((as.dist(Ds) - dist(Xk))^2)), "\n")
+}
+library(smacof)
+ord <- mds(as.dist(Ds), ndim = 2, type = "ordinal")
+ord$stress
+plot(ord, plot.type = "Shepard")
